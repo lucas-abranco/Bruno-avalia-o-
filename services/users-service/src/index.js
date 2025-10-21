@@ -1,9 +1,10 @@
 import express from 'express';
 import morgan from 'morgan';
-import { nanoid } from 'nanoid';
+import { PrismaClient } from '@prisma/client';
 import { createChannel } from './amqp.js';
 import { ROUTING_KEYS } from '../common/events.js';
 
+const prisma = new PrismaClient();
 const app = express();
 app.use(express.json());
 app.use(morgan('dev'));
@@ -12,9 +13,6 @@ const PORT = process.env.PORT || 3001;
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://guest:guest@localhost:5672';
 const EXCHANGE = process.env.EXCHANGE || 'app.topic';
 
-// In-memory "DB"
-const users = new Map();
-
 let amqp = null;
 (async () => {
   try {
@@ -22,43 +20,202 @@ let amqp = null;
     console.log('[users] AMQP connected');
   } catch (err) {
     console.error('[users] AMQP connection failed:', err.message);
+    // Em produção, implementar retentativas com backoff exponencial
   }
 })();
 
+// --- FUNÇÃO PARA PROCESSAR O OUTBOX ---
+async function processOutboxEvents() {
+  if (!amqp?.ch) {
+    console.warn('[users][outbox] AMQP channel not available, skipping event processing.');
+    return { published: 0, errors: 0 };
+  }
+  console.log('[users][outbox] Processing pending events...');
+  let publishedCount = 0;
+  let errorCount = 0;
+
+  try {
+    // 1. Busca eventos pendentes e marca-os como 'processing' para evitar concorrência
+    const eventsToProcess = await prisma.$transaction(async (tx) => {
+      const pendingEvents = await tx.domainEvent.findMany({
+        where: { publishedAt: null, processing: false },
+        orderBy: { createdAt: 'asc' },
+        take: 10, // Processa em lotes pequenos
+      });
+
+      if (pendingEvents.length === 0) {
+        return [];
+      }
+
+      const eventIds = pendingEvents.map(event => event.id);
+      await tx.domainEvent.updateMany({
+        where: { id: { in: eventIds } },
+        data: { processing: true },
+      });
+      return pendingEvents;
+    });
+
+    if (eventsToProcess.length === 0) {
+      console.log('[users][outbox] No pending events found.');
+      return { published: 0, errors: 0 };
+    }
+
+    // 2. Tenta publicar cada evento
+    for (const event of eventsToProcess) {
+      try {
+        const payloadBuffer = Buffer.from(event.payload); // O payload já está como JSON string
+        // Usamos confirmação de publicação para garantir a entrega ao broker
+        await new Promise((resolve, reject) => {
+          amqp.ch.publish(EXCHANGE, event.eventType, payloadBuffer, { persistent: true }, (err, ok) => {
+            if (err) {
+              return reject(err);
+            }
+            resolve(ok);
+          });
+        });
+
+        // 3. Marca como publicado no banco SE a publicação foi confirmada
+        await prisma.domainEvent.update({
+          where: { id: event.id },
+          data: { publishedAt: new Date(), processing: false }, // Libera o lock
+        });
+        console.log(`[users][outbox] Published event: ${event.eventType} (ID: ${event.id})`);
+        publishedCount++;
+
+      } catch (publishError) {
+        console.error(`[users][outbox] Failed to publish event ${event.id}:`, publishError.message);
+        // Libera o lock de processamento para tentar novamente mais tarde
+        await prisma.domainEvent.update({
+          where: { id: event.id },
+          data: { processing: false },
+        });
+        errorCount++;
+        // Em produção: implementar retentativas com backoff ou mover para DLQ após X falhas
+      }
+    }
+    console.log(`[users][outbox] Processing finished. Published: ${publishedCount}, Errors: ${errorCount}`);
+    return { published: publishedCount, errors: errorCount };
+
+  } catch (dbError) {
+    console.error('[users][outbox] Database error during event processing:', dbError);
+    // Erro crítico, talvez liberar locks pendentes se possível
+    return { published: 0, errors: 'DB_ERROR' };
+  }
+}
+// ------------------------------------
+
 app.get('/health', (req, res) => res.json({ ok: true, service: 'users' }));
 
-app.get('/', (req, res) => {
-  res.json(Array.from(users.values()));
+app.get('/', async (req, res) => {
+  try {
+    const usersList = await prisma.user.findMany({
+      orderBy: { createdAt: 'desc' }
+    });
+    res.json(usersList);
+  } catch (error) {
+    console.error('[users] Error fetching users:', error);
+    res.status(500).json({ error: 'Failed to fetch users' });
+  }
 });
 
 app.post('/', async (req, res) => {
   const { name, email } = req.body || {};
   if (!name || !email) return res.status(400).json({ error: 'name and email are required' });
 
-  const id = `u_${nanoid(6)}`;
-  const user = { id, name, email, createdAt: new Date().toISOString() };
-  users.set(id, user);
-
-  // Publish event
   try {
-    if (amqp?.ch) {
-      const payload = Buffer.from(JSON.stringify(user));
-      amqp.ch.publish(EXCHANGE, ROUTING_KEYS.USER_CREATED, payload, { persistent: true });
-      console.log('[users] published event:', ROUTING_KEYS.USER_CREATED, user);
+    // Verifica se o email já existe (fora da transação para evitar lock desnecessário)
+    const existingUser = await prisma.user.findUnique({ where: { email } });
+    if (existingUser) {
+      return res.status(409).json({ error: 'Email already exists' });
     }
-  } catch (err) {
-    console.error('[users] publish error:', err.message);
+
+    // --- TRANSAÇÃO ATÔMICA ---
+    // Salva o usuário E o evento na mesma transação
+    const user = await prisma.$transaction(async (tx) => {
+      // 1. Cria o usuário
+      const newUser = await tx.user.create({
+        data: { name, email }
+      });
+
+      // 2. Cria o evento correspondente na tabela de outbox
+      await tx.domainEvent.create({
+        data: {
+          eventType: ROUTING_KEYS.USER_CREATED, // Usamos a chave de roteamento como tipo
+          payload: JSON.stringify(newUser)     // O payload é o usuário criado
+        }
+      });
+      console.log('[users] User and DomainEvent created in transaction for user:', newUser.id);
+      return newUser; // Retorna o usuário criado pela transação
+    });
+    // --- FIM DA TRANSAÇÃO ---
+
+    // REMOVEMOS A PUBLICAÇÃO DIRETA DAQUI
+
+    res.status(201).json(user); // Retorna o usuário criado
+
+    // Opcional: Aciona o processamento do outbox logo após criar (não ideal para produção)
+    processOutboxEvents().catch(err => console.error("Error triggering outbox processing:", err));
+
+
+  } catch (error) {
+    console.error('[users] Error creating user or event:', error);
+    // Verifica se o erro foi de violação de chave única (email duplicado pego na transação)
+    if (error.code === 'P2002' && error.meta?.target?.includes('email')) {
+       return res.status(409).json({ error: 'Email already exists (caught in transaction)' });
+    }
+    res.status(500).json({ error: 'Failed to create user' });
   }
-
-  res.status(201).json(user);
 });
 
-app.get('/:id', (req, res) => {
-  const user = users.get(req.params.id);
-  if (!user) return res.status(404).json({ error: 'not found' });
-  res.json(user);
+app.get('/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id }
+    });
+    if (!user) return res.status(404).json({ error: 'not found' });
+    res.json(user);
+  } catch (error) {
+    console.error(`[users] Error fetching user ${id}:`, error);
+    if (error.code === 'P2023') {
+       return res.status(400).json({ error: 'Invalid user ID format' });
+    }
+    res.status(500).json({ error: 'Failed to fetch user' });
+  }
 });
+
+// Endpoint para acionar manualmente o processamento do outbox (para teste/demo)
+app.post('/publish-events', async (req, res) => {
+    console.log('[users] Manual trigger for outbox processing received.');
+    const result = await processOutboxEvents();
+    res.json({ message: "Outbox processing triggered.", result });
+});
+
+
+async function gracefulShutdown() {
+  console.log('[users] Shutting down gracefully...');
+  try {
+    await prisma.$disconnect();
+    console.log('[users] Prisma disconnected.');
+    if (amqp?.conn) {
+      await amqp.conn.close();
+      console.log('[users] AMQP connection closed.');
+    }
+  } catch (e) {
+    console.error('[users] Error during shutdown:', e);
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
 
 app.listen(PORT, () => {
   console.log(`[users] listening on http://localhost:${PORT}`);
+  // Inicia um loop simples para processar eventos periodicamente (não ideal para produção)
+  // Em produção, usar um worker separado ou sistema de agendamento mais robusto.
+  setInterval(() => {
+     processOutboxEvents().catch(err => console.error("Periodic outbox processing error:", err));
+  }, 15000); // Tenta processar a cada 15 segundos
 });

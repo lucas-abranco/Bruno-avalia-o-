@@ -8,6 +8,12 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest
+    # ADICIONAMOS A VERIFICAÇÃO DE SAÚDE
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
 
   users:
     build:
@@ -18,8 +24,10 @@ services:
       PORT: 3001
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       EXCHANGE: app.topic
+    # CORRIGIMOS O DEPENDS_ON
     depends_on:
-      - rabbitmq
+      rabbitmq:
+        condition: service_healthy
     ports:
       - "3001:3001"
 
@@ -36,9 +44,12 @@ services:
       EXCHANGE: app.topic
       QUEUE: orders.q
       ROUTING_KEY_USER_CREATED: user.created
+    # CORRIGIMOS O DEPENDS_ON
     depends_on:
-      - rabbitmq
-      - users
+      rabbitmq:
+        condition: service_healthy
+      users:
+        condition: service_started # 'users' ainda não tem healthcheck
     ports:
       - "3002:3002"
 
@@ -56,3 +67,4 @@ services:
       - orders
     ports:
       - "3000:3000"
+      
