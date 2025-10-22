@@ -1,0 +1,37 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  // O Prisma vai criar o arquivo do banco de dados SQLite aqui:
+  url      = "file:./dev.db"
+}
+
+// Definindo a nossa tabela de Usuário
+model User {
+  id        String   @id @default(cuid()) // ID único (ex: ck...) gerado pelo Prisma
+  name      String
+  email     String   @unique // Email deve ser único
+  createdAt DateTime @default(now()) // Data de criação automática
+
+  @@map("users") // Nome da tabela no banco de dados será "users"
+}
+
+// ---- ADICIONE ESTE MODELO ----
+// Tabela para o Outbox Pattern
+model DomainEvent {
+  id            String    @id @default(cuid()) // ID único do evento
+  eventType     String                       // Tipo do evento (ex: 'user.created')
+  payload       String                       // Conteúdo do evento (JSON string)
+  createdAt     DateTime  @default(now())      // Quando o evento foi criado
+  publishedAt   DateTime?                    // Quando foi publicado (null se pendente)
+  processing    Boolean   @default(false)    // Flag para evitar processamento concorrente
+
+  @@index([publishedAt, processing, createdAt]) // Índice para buscar eventos pendentes
+  @@map("domain_events") // Nome da tabela
+}
+// ------------------------------

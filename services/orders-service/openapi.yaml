@@ -1,0 +1,107 @@
+openapi: 3.0.0
+info:
+  title: Orders Service API
+  version: 1.0.0
+  description: API for managing orders
+servers:
+  - url: /orders
+    description: Gateway URL
+paths:
+  /:
+    get:
+      summary: List all orders
+      tags: [Orders]
+      responses:
+        '200':
+          description: A list of orders
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Order'
+    post:
+      summary: Create a new order
+      tags: [Orders]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInput'
+      responses:
+        '201':
+          description: Order created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          description: Bad request (missing fields or invalid user)
+  /{id}/cancel:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+        description: The order ID
+    patch:
+      summary: Cancel an order
+      tags: [Orders]
+      responses:
+        '200':
+          description: Order cancelled successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          description: Order not found
+
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        sku:
+          type: string
+        qty:
+          type: integer
+    OrderInput:
+      type: object
+      required: [userId, items, total]
+      properties:
+        userId:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Item'
+        total:
+          type: number
+          format: float
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+          format: cuid
+        userId:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Item'
+        total:
+          type: number
+          format: float
+        status:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+tags:
+  - name: Orders
+    description: Operations related to orders
