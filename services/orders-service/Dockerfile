@@ -6,6 +6,8 @@ WORKDIR /app
 COPY services/orders-service/package*.json ./
 # Copia o schema do Prisma
 COPY services/orders-service/prisma ./prisma/
+# Copia o ficheiro OpenAPI
+COPY services/orders-service/openapi.yaml ./openapi.yaml
 
 # Instala TODAS as dependências
 RUN npm install
@@ -34,6 +36,8 @@ COPY --from=builder /app/prisma/dev.db ./prisma/dev.db
 # Copia o código fonte
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/common ./common
+# Copia o ficheiro OpenAPI do estágio builder
+COPY --from=builder /app/openapi.yaml ./openapi.yaml
 
 ENV PORT=3002
 EXPOSE 3002

@@ -4,6 +4,19 @@ import { PrismaClient } from '@prisma/client';
 import { createChannel } from './amqp.js';
 import { ROUTING_KEYS } from '../common/events.js';
 
+// --- ADICIONA IMPORTS PARA SWAGGER ---
+import swaggerUi from 'swagger-ui-express';
+import YAML from 'yamljs';
+import path from 'path'; // Para ajudar a encontrar o ficheiro YAML
+import { fileURLToPath } from 'url'; // Para __dirname em ESM
+// ------------------------------------
+
+// --- ADICIONA HELPER __DIRNAME E CARREGA YAML ---
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const swaggerDocument = YAML.load(path.join(__dirname, '../openapi.yaml')); // Assume openapi.yaml está na raiz do serviço
+// -------------------------------------------
+
 const prisma = new PrismaClient();
 const app = express();
 app.use(express.json());
@@ -149,8 +162,6 @@ app.post('/', async (req, res) => {
     });
     // --- FIM DA TRANSAÇÃO ---
 
-    // REMOVEMOS A PUBLICAÇÃO DIRETA DAQUI
-
     res.status(201).json(user); // Retorna o usuário criado
 
     // Opcional: Aciona o processamento do outbox logo após criar (não ideal para produção)
@@ -184,6 +195,75 @@ app.get('/:id', async (req, res) => {
   }
 });
 
+// ---- ROTA PUT ----
+app.put('/:id', async (req, res) => {
+  const { id } = req.params;
+  const { name, email } = req.body || {};
+
+  // Validação básica: Pelo menos um campo deve ser fornecido
+  if (!name && !email) {
+    return res.status(400).json({ error: 'At least name or email must be provided for update' });
+  }
+
+  try {
+    // Verifica se o NOVO email (se fornecido) já está em uso por OUTRO usuário
+    if (email) {
+        const existingEmailUser = await prisma.user.findUnique({ where: { email } });
+        // Se o email existe E pertence a um usuário diferente do que estamos atualizando
+        if (existingEmailUser && existingEmailUser.id !== id) {
+            return res.status(409).json({ error: 'New email address is already in use' });
+        }
+    }
+
+    // --- TRANSAÇÃO ATÔMICA ---
+    // Atualiza o usuário E cria o evento na mesma transação
+    const updatedUser = await prisma.$transaction(async (tx) => {
+      // 1. Tenta atualizar o usuário
+      const user = await tx.user.update({
+        where: { id },
+        data: {
+          // Só atualiza os campos que foram fornecidos no body
+          ...(name && { name }), // Atualiza nome se name não for undefined/null/""
+          ...(email && { email }), // Atualiza email se email não for undefined/null/""
+        },
+      });
+
+      // 2. Cria o evento user.updated na tabela de outbox
+      await tx.domainEvent.create({
+        data: {
+          eventType: ROUTING_KEYS.USER_UPDATED,
+          payload: JSON.stringify(user) // O payload é o usuário ATUALIZADO
+        }
+      });
+      console.log('[users] User updated and DomainEvent created in transaction for user:', user.id);
+      return user; // Retorna o usuário atualizado pela transação
+    });
+    // --- FIM DA TRANSAÇÃO ---
+
+    res.json(updatedUser); // Retorna o usuário atualizado
+
+    // Opcional: Aciona o processamento do outbox
+    processOutboxEvents().catch(err => console.error("Error triggering outbox processing after update:", err));
+
+  } catch (error) {
+    console.error(`[users] Error updating user ${id}:`, error);
+    // Verifica se o erro é P2025 (Registro não encontrado para atualização)
+    if (error.code === 'P2025') {
+       return res.status(404).json({ error: 'User not found for update' });
+    }
+    // Verifica se o erro é P2023 (ID inválido)
+    if (error.code === 'P2023') {
+      return res.status(400).json({ error: 'Invalid user ID format' });
+    }
+    // Verifica erro de violação de chave única (email duplicado pego na transação)
+    if (error.code === 'P2002' && error.meta?.target?.includes('email')) {
+      return res.status(409).json({ error: 'Email address conflict during update (caught in transaction)' });
+    }
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+// ---------------------
+
 // Endpoint para acionar manualmente o processamento do outbox (para teste/demo)
 app.post('/publish-events', async (req, res) => {
     console.log('[users] Manual trigger for outbox processing received.');
@@ -211,6 +291,10 @@ async function gracefulShutdown() {
 process.on('SIGTERM', gracefulShutdown);
 process.on('SIGINT', gracefulShutdown);
 
+// --- ADICIONA ROTA DO SWAGGER ANTES DO LISTEN ---
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+// ---------------------------------------------
+
 app.listen(PORT, () => {
   console.log(`[users] listening on http://localhost:${PORT}`);
   // Inicia um loop simples para processar eventos periodicamente (não ideal para produção)
@@ -219,3 +303,6 @@ app.listen(PORT, () => {
      processOutboxEvents().catch(err => console.error("Periodic outbox processing error:", err));
   }, 15000); // Tenta processar a cada 15 segundos
 });
+
+// Exporta o app para ser usado nos testes com Supertest
+export default app;
